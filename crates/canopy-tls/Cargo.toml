@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 rcgen = { workspace = true }
+rustls = { workspace = true }
 thiserror = { workspace = true }

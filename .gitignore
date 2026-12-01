@@ -8,3 +8,4 @@ Cargo.lock
 Thumbs.db
 .idea
 .vscode
+/dist

@@ -2,7 +2,7 @@
 
 > A fake internet for malware analysis labs. One static binary that answers DNS, HTTP, HTTPS, SMTP, FTP, IRC and anything else a sample reaches for, so the sample behaves as if it were online while nothing ever leaves the machine.
 
-**Status:** Design / early build. Written from scratch in Rust.
+**Status:** Working. Written from scratch in Rust. DNS, HTTP, HTTPS with on the fly certificates, SMTP, IMAP, POP3, FTP, TFTP, IRC and the catch all are implemented, with packet capture and controlled mode forwarding.
 
 **Releases:**
 
@@ -117,16 +117,18 @@ Protocol sniffing means a sample talking HTTP on port 8443 is still answered as 
 
 | Service | Default port | Transport | Behavior |
 |---|---|---|---|
-| Domain Name System (DNS) | 53 | UDP | Every name resolves to the gateway address unless a rule says otherwise. Queries are logged |
-| HTTP | 80 | TCP | Templated responses per path, fake payload bodies, request lines and headers logged |
-| HTTPS | 443 | TCP | Certificate minted on the fly for the requested name, then handled as HTTP |
-| Simple Mail Transfer Protocol (SMTP) | 25 | TCP | Full session accepted, message and attachments recorded |
-| Internet Message Access Protocol (IMAP) | 143 | TCP | Minimal session, enough for a mail client to believe it |
-| Post Office Protocol version 3 (POP3) | 110 | TCP | Minimal session |
-| File Transfer Protocol (FTP) | 21 | TCP | Login always succeeds, uploads and downloads recorded |
-| Trivial File Transfer Protocol (TFTP) | 69 | UDP | Read and write requests accepted |
-| Internet Relay Chat (IRC) | 6667 | TCP | Numeric replies, channel traffic logged, enough for legacy bots |
-| Catch all | any | TCP and UDP | Accepts anything, optional banner per well known port, records the payload |
+| Domain Name System (DNS) | 53 | UDP | Real response packets. Every name resolves to the gateway address unless a rule pins another address or returns NXDOMAIN. Queries logged |
+| HTTP | 80 | TCP | Templated responses per path, request line and headers logged, longest matching path wins |
+| HTTPS | 443 | TCP | Handshake terminated with a certificate minted for the requested name, then handled as HTTP |
+| Simple Mail Transfer Protocol (SMTP) | 25 | TCP | Greeting and the full verb set, session data recorded |
+| Internet Message Access Protocol (IMAP) | 143 | TCP | Tagged replies for capability, login, select, list and logout |
+| Post Office Protocol version 3 (POP3) | 110 | TCP | Login, stat, list and quit |
+| File Transfer Protocol (FTP) | 21 | TCP | Login always succeeds, transfer commands answered and recorded |
+| Trivial File Transfer Protocol (TFTP) | 69 | UDP | Read and write requests acknowledged |
+| Internet Relay Chat (IRC) | 6667 | TCP | Numeric welcome, ping and join answered, channel traffic logged |
+| Catch all | any | TCP | Accepts anything on the ports given with `--extra-port`, optional banner per well known port, records the payload |
+
+Protocol detection runs before the handler, so a sample speaking HTTP on port 8443 is answered as HTTP and a TLS handshake on port 9001 still gets a certificate. The detector waits a short moment for the client to speak first; if the protocol is one where the server greets first, the configured service is used instead.
 
 ## 5. Modes
 
@@ -135,9 +137,11 @@ flowchart TD
     M{"Mode"} -->|"isolated, the default"| I["Nothing leaves the machine. Every destination is answered locally"]
     M -->|"controlled"| C{"Destination on the allow list"}
     M -->|"passthrough"| P["Real traffic to the real internet. Needs --i-understand-the-risk"]
-    C -->|"yes"| OUT["Forwarded, both directions recorded"]
+    C -->|"yes"| OUT["Forwarded to the real host, both directions copied and recorded"]
     C -->|"no"| I
 ```
+
+In controlled mode the destination is taken from the HTTP Host header or the TLS server name, so the allow list is matched against the name the sample asked for rather than an address it was redirected to.
 
 `isolated` is the default and needs no flag. `passthrough` refuses to start without the acknowledgement flag, and a configuration file can forbid it outright.
 
@@ -236,13 +240,15 @@ canopy --json | jq 'select(.kind=="http_request")'
 
 ## 9. Transport Layer Security interception
 
-Canopy generates its own certificate authority at start, keeps it in memory, and mints a certificate per requested name using Server Name Indication (SNI), caching each one. `--export-ca` writes the root certificate so it can be installed in the lab image. Nothing is written to disk unless that flag is used.
+Canopy generates its own certificate authority at start, keeps it in memory, and mints a leaf certificate per requested name from the Server Name Indication (SNI) field, caching each one. The handshake is terminated with `rustls`, and the decrypted stream is handled as HTTP. `--export-ca` writes the root certificate so it can be installed in the lab image. Nothing is written to disk unless that flag is used.
 
 A sample that pins a certificate will still fail to connect, and that failure is itself a useful signal, recorded as a TLS handshake event.
 
 ## 10. Packet capture
 
-With `--capture` a PCAPNG file is written that Wireshark and `tshark` read directly. The writer is part of `canopy-capture` and emits a section header block, an interface description block, and one enhanced packet block per packet, so the file stays valid even if the process is killed mid run.
+With `--capture` a PCAPNG file is written that Wireshark and `tshark` read directly. The writer is part of `canopy-capture`: a section header block, an interface description block with link type raw, and one enhanced packet block per record, flushed after every write so the file stays valid even if the process is killed mid run.
+
+Canopy sees traffic at the socket, not on the wire, so each payload is wrapped in a synthesized IPv4 header with a correct header checksum, plus a TCP or UDP header carrying the real ports and addresses. That is enough for Wireshark to dissect the streams and for `tshark` filters to work. For true wire level capture, run Canopy behind a bridge and capture there as well.
 
 ## 11. Using Canopy as a library
 
@@ -293,20 +299,29 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 ```
 
-Tests cover the parts that are easy to get wrong and expensive to debug later: protocol sniffing on non standard ports, rule precedence, DNS name parsing including refusing compression pointers, PCAPNG block lengths, certificate minting and caching, and that passthrough refuses to start without the acknowledgement flag.
+54 tests cover the parts that are easy to get wrong and expensive to debug later: protocol detection on non standard ports, rule precedence, DNS name parsing including refusing compression pointers, DNS response building for answers and NXDOMAIN, PCAPNG block lengths and padding, IPv4 header checksums, certificate minting and caching into rustls, and that passthrough refuses to start without the acknowledgement flag. Three of them are end to end: a real HTTP request over a socket, a full SMTP greeting and session, and a DNS query answered with the gateway address.
+
+Release binaries:
+
+```bash
+cargo build --release -p canopy-cli
+```
+
+The Linux build is dynamically linked against the system C library. For a fully static binary add the musl target with `rustup target add x86_64-unknown-linux-musl` and build with `--target x86_64-unknown-linux-musl`.
 
 ## 14. Roadmap
 
 ```mermaid
 flowchart LR
-    P0["Phase 0<br/>Core, config, modes, rules, event sink"] --> P1
-    P1["Phase 1<br/>TCP services: http, smtp, ftp, irc, catch all<br/>protocol sniffing"] --> P2
-    P2["Phase 2<br/>UDP services: dns, tftp<br/>real reply packets"] --> P3
-    P3["Phase 3<br/>TLS interception end to end<br/>certificate export and trust"] --> P4
-    P4["Phase 4<br/>Packet capture on the wire, not only at the socket"] --> P5
-    P5["Phase 5<br/>Controlled mode forwarding, allow list, both directions recorded"] --> P6
-    P6["Phase 6<br/>Embedded in Vivarium, adapter proven from both sides"]
-    P1 -.->|"the sink and config shape must not change after this"| P6
+    P0["Done<br/>Core, config, modes, rules, event sink"] --> P1
+    P1["Done<br/>TCP services, protocol detection<br/>http, smtp, imap, pop3, ftp, irc, catch all"] --> P2
+    P2["Done<br/>UDP services: dns with real reply packets, tftp"] --> P3
+    P3["Done<br/>TLS termination, per name minting, root export"] --> P4
+    P4["Done<br/>Capture to PCAPNG with synthesized headers"] --> P5
+    P5["Done<br/>Controlled mode forwarding by host name"] --> P6
+    P6["Next<br/>Wire level capture behind a bridge"] --> P7
+    P7["Next<br/>Embedded in Vivarium, adapter proven from both sides"] --> P8
+    P8["Later<br/>Fuzz targets for every parser, IPv6, TLS forwarding in controlled mode"]
 ```
 
 ## 15. Prior art
