@@ -1,0 +1,32 @@
+mode = "isolated"
+answer_with = "10.66.0.1"
+tls_intercept = true
+
+[[rules.dns]]
+host = "*.example"
+
+[[rules.dns]]
+host = "blocked.test"
+nxdomain = true
+
+[[rules.dns]]
+host = "pinned.example"
+answer = "10.66.0.9"
+
+[[rules.http]]
+path = "/"
+status = 200
+content_type = "text/html; charset=utf-8"
+body = "<html><body>ok</body></html>"
+
+[[rules.http]]
+path = "/gate.php"
+status = 200
+content_type = "text/plain; charset=utf-8"
+body = "ok"
+
+[[rules.http]]
+path = "/update/payload.exe"
+status = 200
+content_type = "application/octet-stream"
+body = "MZ"

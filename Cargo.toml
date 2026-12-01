@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/canopy-capture",
+    "crates/canopy-cli",
+    "crates/canopy-core",
+    "crates/canopy-proto",
+    "crates/canopy-tls",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://github.com/qays9/canopy"
+
+[workspace.dependencies]
+canopy-capture = { path = "crates/canopy-capture" }
+canopy-core = { path = "crates/canopy-core" }
+canopy-proto = { path = "crates/canopy-proto" }
+canopy-tls = { path = "crates/canopy-tls" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rcgen = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "signal"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
