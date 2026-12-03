@@ -342,6 +342,6 @@ Worth reading before adding a handler. Studied, not copied.
 - No real malware in the repository, in issues, or in tests.
 - Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before opening a pull request.
 
-License: choose before the first public commit, Apache-2.0 or MIT, and add the file.
+License: MIT
 
 Canopy is for defensive research and analysis labs. The authors accept no liability for misuse or for running hostile software on an inadequately isolated network.
