@@ -16,7 +16,7 @@ pub enum ModeArg {
     version
 )]
 #[command(group(
-    ArgGroup::new("action").multiple(false).args(["list_services", "rules_check", "export_ca"])
+    ArgGroup::new("action").multiple(false).args(["list_services", "rules_check", "export_ca", "man", "examples", "explain"])
 ))]
 pub struct Args {
     #[arg(short = 's', long, value_name = "LIST", value_delimiter = ',')]
@@ -43,6 +43,12 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub capture: Option<PathBuf>,
 
+    #[arg(long, value_name = "DIR")]
+    pub dump: Option<PathBuf>,
+
+    #[arg(long, value_name = "PATH")]
+    pub summary: Option<PathBuf>,
+
     #[arg(long, value_name = "PORT", value_delimiter = ',')]
     pub extra_port: Vec<u16>,
 
@@ -63,6 +69,15 @@ pub struct Args {
 
     #[arg(long, value_name = "PATH")]
     pub rules_check: Option<PathBuf>,
+
+    #[arg(long, value_name = "TOPIC", num_args = 0..=1, default_missing_value = "overview")]
+    pub man: Option<String>,
+
+    #[arg(long)]
+    pub examples: bool,
+
+    #[arg(long, value_name = "CODE")]
+    pub explain: Option<String>,
 
     #[arg(long)]
     pub json: bool,

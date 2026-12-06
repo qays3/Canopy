@@ -29,10 +29,11 @@
 10. [Packet capture](#10-packet-capture)
 11. [Using Canopy as a library](#11-using-canopy-as-a-library)
 12. [Repository layout](#12-repository-layout)
-13. [Build and test](#13-build-and-test)
-14. [Roadmap](#14-roadmap)
-15. [Prior art](#15-prior-art)
-16. [Contributing and license](#16-contributing-and-license)
+13. [Trying it without malware](#13-trying-it-without-malware)
+14. [Build and test](#14-build-and-test)
+15. [Roadmap](#15-roadmap)
+16. [Prior art](#16-prior-art)
+17. [Contributing and license](#17-contributing-and-license)
 
 ---
 
@@ -118,7 +119,7 @@ Protocol sniffing means a sample talking HTTP on port 8443 is still answered as 
 | Service | Default port | Transport | Behavior |
 |---|---|---|---|
 | Domain Name System (DNS) | 53 | UDP | Real response packets. Every name resolves to the gateway address unless a rule pins another address or returns NXDOMAIN. Queries logged |
-| HTTP | 80 | TCP | Templated responses per path, request line and headers logged, longest matching path wins |
+| HTTP | 80 | TCP | Templated responses per path, bodies can come from a file on disk, keep alive honored, request line and headers logged, longest matching path wins |
 | HTTPS | 443 | TCP | Handshake terminated with a certificate minted for the requested name, then handled as HTTP |
 | Simple Mail Transfer Protocol (SMTP) | 25 | TCP | Greeting and the full verb set, session data recorded |
 | Internet Message Access Protocol (IMAP) | 143 | TCP | Tagged replies for capability, login, select, list and logout |
@@ -220,6 +221,19 @@ body = "ok"
 
 Matching: DNS patterns may start with `*.` to cover subdomains, and the longest matching HTTP path wins, so `/update/payload.exe` beats `/`.
 
+A rule can serve a file instead of an inline string, which is how a sample gets handed something that looks like a real payload. If the file is missing the inline body is used instead, so a broken path never kills the response.
+
+```toml
+[[rules.http]]
+path = "/update/payload.exe"
+status = 200
+content_type = "application/octet-stream"
+body_file = "./payloads/fake.bin"
+body = "MZ"
+```
+
+Connections are kept open for HTTP/1.1 unless the client sends `Connection: close`, and closed for HTTP/1.0 unless it asks for keep alive. A sample that reuses one socket for several requests behaves as it would against a real server.
+
 ## 8. Events
 
 Every handler emits a structured event. The binary prints them; an embedding tool stores them.
@@ -276,6 +290,7 @@ flowchart LR
     ROOT["canopy/"] --> META["Cargo.toml workspace<br/>rust-toolchain.toml, rustfmt.toml, deny.toml"]
     ROOT --> CRATES["crates/"]
     ROOT --> RULES["rules/<br/>example rule files"]
+    ROOT --> SAMPLE["sample/<br/>beacon.rs and language testers, build scripts"]
     CRATES --> C1["canopy-cli<br/>binary: canopy, canopy.exe"]
     CRATES --> C2["canopy-core<br/>config, modes, rules, services, events"]
     CRATES --> C3["canopy-proto<br/>sniffing, dns, http, smtp, ftp, tftp, irc, catchall"]
@@ -283,7 +298,51 @@ flowchart LR
     CRATES --> C5["canopy-capture<br/>PCAPNG writer"]
 ```
 
-## 13. Build and test
+## 13. Trying it without malware
+
+The `sample/` folder holds benign test clients that generate the traffic Canopy answers, the same idea as the probes shipped with other analysis tools. None of them carry a payload or do anything harmful: they resolve a name, open a connection, and print what came back. They are how you check a rule file or a handler without touching a real sample.
+
+| Tester | Language | Exercises |
+|---|---|---|
+| `beacon.rs` | Rust, compiled | dns, http GET and POST, smtp, ftp, irc in one run |
+| `http_test.py` | Python, stdlib | GET, POST with a body, a file download |
+| `dns_test.py` | Python, stdlib | A, AAAA, CNAME, MX, TXT queries against the resolver |
+| `smtp_test.py` | Python, stdlib | a full mail session, the message is captured by Canopy |
+| `ftp_test.py` | Python, stdlib | login and a STOR upload over the data channel |
+| `net_test.sh` | shell, curl and dig | http, https, dns from the command line |
+
+Compile the Rust one, the rest run as is:
+
+```bash
+cd sample
+./build.sh          # or build.ps1 on Windows, needs rustc
+```
+
+Start Canopy, then run a tester against it:
+
+```bash
+canopy --services=dns,http,https,smtp,ftp,irc --rules=./rules/qayssarayra.toml --dump=./loot --summary=./run.json --json
+```
+
+```bash
+cd sample
+./beacon 10.66.0.1
+python3 dns_test.py 10.66.0.1 c2.qayssarayra.com
+python3 smtp_test.py 10.66.0.1
+python3 ftp_test.py 10.66.0.1
+```
+
+The Python HTTP tester resolves by name through the system resolver, so for it to reach Canopy by name the host's resolver must point at the Canopy address. Point it there, then:
+
+```bash
+python3 http_test.py c2.qayssarayra.com
+```
+
+Every line a tester prints has a matching event on the Canopy side. After a run, `loot/` holds every upload and `run.json` holds the totals.
+
+`rules/qayssarayra.toml` is a ready rule file that pins `*.qayssarayra.com` to the gateway and answers a few paths, so a client that beacons to that domain is fully served inside the lab while nothing reaches the real domain.
+
+## 14. Build and test
 
 ```bash
 cargo build --release -p canopy-cli --target x86_64-unknown-linux-musl
@@ -299,7 +358,7 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 ```
 
-54 tests cover the parts that are easy to get wrong and expensive to debug later: protocol detection on non standard ports, rule precedence, DNS name parsing including refusing compression pointers, DNS response building for answers and NXDOMAIN, PCAPNG block lengths and padding, IPv4 header checksums, certificate minting and caching into rustls, and that passthrough refuses to start without the acknowledgement flag. Three of them are end to end: a real HTTP request over a socket, a full SMTP greeting and session, and a DNS query answered with the gateway address.
+58 tests cover the parts that are easy to get wrong and expensive to debug later: protocol detection on non standard ports, rule precedence, DNS name parsing including refusing compression pointers, DNS response building for answers and NXDOMAIN, PCAPNG block lengths and padding, IPv4 header checksums, certificate minting and caching into rustls, keep alive decided per version and header, serving a body from a file and falling back when it is missing, and that passthrough refuses to start without the acknowledgement flag. Three of them are end to end: a real HTTP request over a socket, a full SMTP greeting and session, and a DNS query answered with the gateway address.
 
 Release binaries:
 
@@ -309,7 +368,7 @@ cargo build --release -p canopy-cli
 
 The Linux build is dynamically linked against the system C library. For a fully static binary add the musl target with `rustup target add x86_64-unknown-linux-musl` and build with `--target x86_64-unknown-linux-musl`.
 
-## 14. Roadmap
+## 15. Roadmap
 
 ```mermaid
 flowchart LR
@@ -324,7 +383,7 @@ flowchart LR
     P8["Later<br/>Fuzz targets for every parser, IPv6, TLS forwarding in controlled mode"]
 ```
 
-## 15. Prior art
+## 16. Prior art
 
 Worth reading before adding a handler. Studied, not copied.
 
@@ -335,7 +394,7 @@ Worth reading before adding a handler. Studied, not copied.
 - pcapng format, current Internet-Draft: https://datatracker.ietf.org/doc/draft-ietf-opsawg-pcapng/
 - Wireshark and tshark: https://www.wireshark.org/docs/
 
-## 16. Contributing and license
+## 17. Contributing and license
 
 - Open an issue before large changes.
 - Every parser and protocol handler needs tests, and a fuzz target once the handler is real.

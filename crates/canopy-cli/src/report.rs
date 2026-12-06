@@ -1,3 +1,4 @@
+use crate::manual;
 use anyhow::Context;
 use canopy_core::{Config, Service};
 use canopy_tls::Authority;
@@ -38,5 +39,41 @@ pub fn export_ca(path: &Path) -> anyhow::Result<ExitCode> {
     let authority = Authority::generate("Canopy Root")?;
     authority.write_root(path)?;
     println!("{}", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn man(topic: &str) -> anyhow::Result<ExitCode> {
+    if topic == "overview" {
+        println!("{}", manual::overview());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if topic == "list" {
+        print!("{}", manual::list());
+        return Ok(ExitCode::SUCCESS);
+    }
+    match manual::page(topic) {
+        Some(page) => {
+            print!("{page}");
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("unknown topic: {topic}");
+            print!("{}", manual::list());
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+pub fn explain(code: &str) -> anyhow::Result<ExitCode> {
+    let text = match code {
+        "0" => "success",
+        "1" => "generic error",
+        "2" => "usage error, including two action flags in one invocation",
+        _ => {
+            eprintln!("unknown exit code: {code}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    println!("{code}: {text}");
     Ok(ExitCode::SUCCESS)
 }

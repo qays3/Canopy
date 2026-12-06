@@ -1,0 +1,30 @@
+[[rules.dns]]
+host = "*.qayssarayra.com"
+answer = "10.66.0.1"
+
+[[rules.dns]]
+host = "qayssarayra.com"
+answer = "10.66.0.1"
+
+[[rules.dns]]
+host = "mail.qayssarayra.com"
+mx = "mail.qayssarayra.com"
+txt = "v=spf1 -all"
+
+[[rules.http]]
+path = "/"
+status = 200
+content_type = "text/html; charset=utf-8"
+body = "<!doctype html><title>ok</title><body>ok</body>"
+
+[[rules.http]]
+path = "/status"
+status = 200
+content_type = "text/plain; charset=utf-8"
+body = "ok"
+
+[[rules.http]]
+path = "/files/sample.bin"
+status = 200
+content_type = "application/octet-stream"
+body = "MZ canopy test artifact"

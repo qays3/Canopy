@@ -2,28 +2,54 @@ use crate::args::{Args, ModeArg};
 use anyhow::{anyhow, Context};
 use canopy_capture::{Capture, Transport};
 use canopy_core::{
-    Config, Event, EventKind, EventSink, FnSink, Mode, RuleSet, Service, ServiceSet,
+    Config, Dump, Event, EventKind, EventSink, Mode, RuleSet, Service, ServiceSet, Stats,
 };
 use canopy_proto::{
     answer_for, build_response, catchall_banner, ftp_greeting, ftp_reply_for, imap_greeting,
-    imap_reply_for, irc_greeting, irc_reply_for, parse_query_name, parse_request_line,
-    pop3_greeting, pop3_reply_for, render_response, smtp_greeting, smtp_reply_for, tftp_opcode,
+    imap_reply_for, irc_greeting, irc_reply_for, parse_question, parse_request_line, pop3_greeting,
+    pop3_reply_for, qtype_name, render_response, smtp_greeting, smtp_reply_for, tftp_opcode,
+    wants_keep_alive,
 };
 use canopy_tls::{Authority, SniResolver};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 
-const PEEK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+const PEEK_WAIT: Duration = Duration::from_millis(400);
+const DATA_WAIT: Duration = Duration::from_secs(5);
+const MAX_BODY: usize = 1024 * 1024;
 
 pub struct Runtime {
     pub config: Arc<Config>,
     pub sink: Arc<dyn EventSink>,
     pub capture: Option<Arc<Capture>>,
     pub authority: Arc<Authority>,
+    pub dump: Option<Arc<Dump>>,
+    pub stats: Arc<Stats>,
+}
+
+struct CliSink {
+    json: bool,
+    stats: Arc<Stats>,
+}
+
+impl EventSink for CliSink {
+    fn emit(&self, event: Event) {
+        self.stats.record(&event);
+        if self.json {
+            if let Ok(line) = serde_json::to_string(&event) {
+                println!("{line}");
+            }
+        } else if event.kind == EventKind::Error {
+            tracing::warn!(service = %event.service, "{}", event.summary);
+        } else {
+            tracing::info!(service = %event.service, kind = ?event.kind, "{}", event.summary);
+        }
+    }
 }
 
 pub fn start(args: Args) -> anyhow::Result<ExitCode> {
@@ -33,29 +59,29 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
     } else {
         ServiceSet::parse_list(&args.services).map_err(|name| anyhow!("unknown service: {name}"))?
     };
-    let json = args.json;
-    let sink: Arc<dyn EventSink> = Arc::new(FnSink(move |event: Event| {
-        if json {
-            if let Ok(line) = serde_json::to_string(&event) {
-                println!("{line}");
-            }
-        } else {
-            tracing::info!(service = %event.service, kind = ?event.kind, "{}", event.summary);
-        }
-    }));
+
+    let stats = Arc::new(Stats::new());
+    let sink: Arc<dyn EventSink> = Arc::new(CliSink { json: args.json, stats: stats.clone() });
     let capture = match config.capture.as_ref() {
         Some(path) => Some(Arc::new(Capture::create(path)?)),
         None => None,
     };
-    let runtime = Runtime {
+    let dump = match config.dump.as_ref() {
+        Some(path) => Some(Arc::new(Dump::new(path)?)),
+        None => None,
+    };
+
+    let runtime = Arc::new(Runtime {
         config: Arc::new(config),
         sink,
         capture,
         authority: Arc::new(Authority::generate("Canopy Root")?),
-    };
+        dump,
+        stats,
+    });
 
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    tokio_runtime.block_on(serve(Arc::new(runtime), services, args.extra_port.clone()))?;
+    tokio_runtime.block_on(serve(runtime, services, args.extra_port.clone()))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -84,6 +110,12 @@ fn build_config(args: &Args) -> anyhow::Result<Config> {
     }
     if args.capture.is_some() {
         config.capture = args.capture.clone();
+    }
+    if args.dump.is_some() {
+        config.dump = args.dump.clone();
+    }
+    if args.summary.is_some() {
+        config.summary = args.summary.clone();
     }
     config.passthrough_acknowledged = args.i_understand_the_risk;
     config.validate()?;
@@ -149,11 +181,30 @@ async fn serve(
     }
 
     tokio::signal::ctrl_c().await?;
-    let packets = runtime.capture.as_ref().map(|c| c.packets()).unwrap_or(0);
-    runtime
-        .sink
-        .emit(Event::new(EventKind::Listening, "canopy", "shutting down").with("packets", packets));
+    shutdown(&runtime);
     Ok(())
+}
+
+fn shutdown(runtime: &Runtime) {
+    let packets = runtime.capture.as_ref().map(|c| c.packets()).unwrap_or(0);
+    let artifacts = runtime.dump.as_ref().map(|d| d.count()).unwrap_or(0);
+    let snapshot = runtime.stats.snapshot(artifacts, packets);
+    runtime.sink.emit(
+        Event::new(EventKind::Listening, "canopy", "shutting down")
+            .with("packets", packets)
+            .with("artifacts", artifacts)
+            .with("connections", snapshot.connections),
+    );
+    if let Some(path) = runtime.config.summary.as_ref() {
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            if std::fs::write(path, json).is_ok() {
+                runtime.sink.emit(
+                    Event::new(EventKind::Listening, "canopy", "summary written")
+                        .with("path", path.to_string_lossy().to_string()),
+                );
+            }
+        }
+    }
 }
 
 fn emit_listening(runtime: &Runtime, service: Service, addr: SocketAddr) {
@@ -181,19 +232,27 @@ async fn udp_loop(socket: UdpSocket, service: Service, runtime: Arc<Runtime>) {
         }
         match service {
             Service::Dns => {
-                let host = parse_query_name(payload).unwrap_or_default();
+                let question = parse_question(payload);
+                let host = question.as_ref().map(|q| q.name.clone()).unwrap_or_default();
+                let qtype = question.as_ref().map(|q| q.qtype).unwrap_or(1);
                 let local_answer = runtime.config.answers_locally(&host);
                 let reply = answer_for(
                     &host,
+                    qtype,
                     &runtime.config.rules,
                     runtime.config.answer_with,
                     local_answer,
                 );
                 runtime.sink.emit(
-                    Event::new(EventKind::DnsQuery, "dns", format!("query {host}"))
-                        .peer(peer)
-                        .with("host", host.clone())
-                        .with("reply", format!("{reply:?}")),
+                    Event::new(
+                        EventKind::DnsQuery,
+                        "dns",
+                        format!("{} query {host}", qtype_name(qtype)),
+                    )
+                    .peer(peer)
+                    .with("host", host.clone())
+                    .with("qtype", qtype_name(qtype))
+                    .with("reply", format!("{reply:?}")),
                 );
                 if let Some(response) = build_response(payload, &reply, 60) {
                     let _ = socket.send_to(&response, peer).await;
@@ -207,8 +266,11 @@ async fn udp_loop(socket: UdpSocket, service: Service, runtime: Arc<Runtime>) {
                 runtime.sink.emit(
                     Event::new(EventKind::FileTransfer, "tftp", format!("{opcode:?}"))
                         .peer(peer)
-                        .with("bytes_in", read),
+                        .with("bytes_in", read as u64),
                 );
+                if let Some(dump) = runtime.dump.as_ref() {
+                    let _ = dump.save("tftp", "request", payload);
+                }
                 let ack = [0u8, 4, 0, 0];
                 let _ = socket.send_to(&ack, peer).await;
             }
@@ -216,7 +278,7 @@ async fn udp_loop(socket: UdpSocket, service: Service, runtime: Arc<Runtime>) {
                 runtime.sink.emit(
                     Event::new(EventKind::RawPayload, service.name(), format!("{read} bytes"))
                         .peer(peer)
-                        .with("bytes_in", read),
+                        .with("bytes_in", read as u64),
                 );
             }
         }
@@ -259,10 +321,10 @@ async fn handle(
         runtime
             .sink
             .emit(Event::new(EventKind::TlsHandshake, "https", "handshake completed").peer(peer));
-        return speak(tls, peer, local, Service::Http, runtime).await;
+        return dispatch(tls, peer, local, Service::Http, runtime).await;
     }
 
-    speak(stream, peer, local, detected, runtime).await
+    dispatch(stream, peer, local, detected, runtime).await
 }
 
 async fn sniff_first(stream: &TcpStream) -> Option<Service> {
@@ -271,7 +333,275 @@ async fn sniff_first(stream: &TcpStream) -> Option<Service> {
     canopy_proto::detect(&head[..peeked])
 }
 
-async fn speak<S>(
+async fn dispatch<S>(
+    stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    service: Service,
+    runtime: Arc<Runtime>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match service {
+        Service::Http | Service::Https => serve_http(stream, peer, local, runtime).await,
+        Service::Smtp => serve_smtp(stream, peer, local, runtime).await,
+        Service::Ftp => serve_ftp(stream, peer, local, runtime).await,
+        Service::Irc | Service::Imap | Service::Pop3 => {
+            serve_line(stream, peer, local, service, runtime).await
+        }
+        _ => serve_raw(stream, peer, local, service, runtime).await,
+    }
+}
+
+async fn serve_http<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    runtime: Arc<Runtime>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let mut payload = buffer[..read].to_vec();
+        record(&runtime, peer, local, &payload);
+
+        let Some(request) = parse_request_line(&payload) else {
+            return Ok(());
+        };
+
+        let host = request.host.clone().unwrap_or_default();
+        if !host.is_empty() && !runtime.config.answers_locally(&host) {
+            runtime.sink.emit(
+                Event::new(EventKind::Connection, "forward", format!("forwarding to {host}"))
+                    .peer(peer)
+                    .with("host", host.clone()),
+            );
+            forward(&mut stream, &host, local.port(), &payload, &runtime).await?;
+            return Ok(());
+        }
+
+        if let Some(total) = request.content_length {
+            let header_end = find_header_end(&payload).unwrap_or(payload.len());
+            let want = header_end + total.min(MAX_BODY);
+            while payload.len() < want {
+                let mut more = vec![0u8; 16 * 1024];
+                let n = match tokio::time::timeout(DATA_WAIT, stream.read(&mut more)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e.into()),
+                };
+                payload.extend_from_slice(&more[..n]);
+                record(&runtime, peer, local, &more[..n]);
+            }
+            if let Some(body) = payload.get(header_end..) {
+                if !body.is_empty() {
+                    if let Some(dump) = runtime.dump.as_ref() {
+                        if let Ok(saved) = dump.save("http", "body", body) {
+                            runtime.sink.emit(
+                                Event::new(EventKind::FileTransfer, "http", "upload saved")
+                                    .peer(peer)
+                                    .with("path", saved.path)
+                                    .with("sha256", saved.sha256)
+                                    .with("bytes_in", saved.bytes as u64),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        runtime.sink.emit(
+            Event::new(
+                EventKind::HttpRequest,
+                "http",
+                format!("{} {}", request.method, request.path),
+            )
+            .peer(peer)
+            .with("host", host.clone())
+            .with("user_agent", request.user_agent.clone().unwrap_or_default())
+            .with("bytes_in", read as u64),
+        );
+
+        let keep_alive = wants_keep_alive(&request);
+        let out = render_response(&runtime.config.rules, &request.path, keep_alive);
+        stream.write_all(&out).await?;
+        stream.flush().await?;
+        record(&runtime, local, peer, &out);
+        if !keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+async fn serve_smtp<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    runtime: Arc<Runtime>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let greeting = smtp_greeting("mail.local");
+    stream.write_all(greeting.as_bytes()).await?;
+    record(&runtime, local, peer, greeting.as_bytes());
+
+    let mut lines = LineBuf::default();
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut in_data = false;
+    let mut message: Vec<u8> = Vec::new();
+
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        record(&runtime, peer, local, &buffer[..read]);
+        runtime.sink.emit(
+            Event::new(EventKind::MailMessage, "smtp", format!("{read} bytes"))
+                .peer(peer)
+                .with("bytes_in", read as u64),
+        );
+        lines.push(&buffer[..read]);
+
+        while let Some(line) = lines.next_line() {
+            if in_data {
+                if line == "." {
+                    in_data = false;
+                    save_upload(&runtime, "smtp", "message", &message, peer);
+                    message.clear();
+                    let reply = "250 2.0.0 queued\r\n";
+                    stream.write_all(reply.as_bytes()).await?;
+                    record(&runtime, local, peer, reply.as_bytes());
+                } else {
+                    let stripped = line.strip_prefix('.').unwrap_or(&line);
+                    message.extend_from_slice(stripped.as_bytes());
+                    message.push(b'\n');
+                }
+                continue;
+            }
+            if let Some(reply) = smtp_reply_for(&line) {
+                stream.write_all(reply.as_bytes()).await?;
+                record(&runtime, local, peer, reply.as_bytes());
+            }
+            if line.to_ascii_uppercase().starts_with("DATA") {
+                in_data = true;
+            }
+            if line.to_ascii_uppercase().starts_with("QUIT") {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn serve_ftp<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    runtime: Arc<Runtime>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let greeting = ftp_greeting();
+    stream.write_all(greeting.as_bytes()).await?;
+    record(&runtime, local, peer, greeting.as_bytes());
+
+    let mut lines = LineBuf::default();
+    let mut buffer = vec![0u8; 8 * 1024];
+    let mut pasv: Option<TcpListener> = None;
+
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        record(&runtime, peer, local, &buffer[..read]);
+        lines.push(&buffer[..read]);
+
+        while let Some(line) = lines.next_line() {
+            let upper = line.trim_end().to_ascii_uppercase();
+            runtime.sink.emit(
+                Event::new(EventKind::FileTransfer, "ftp", line.trim_end().to_string())
+                    .peer(peer)
+                    .with("bytes_in", line.len() as u64),
+            );
+
+            if upper.starts_with("PASV") {
+                match open_pasv(local.ip()).await {
+                    Some((listener, reply)) => {
+                        pasv = Some(listener);
+                        stream.write_all(reply.as_bytes()).await?;
+                        record(&runtime, local, peer, reply.as_bytes());
+                    }
+                    None => {
+                        let reply = "425 cannot open data connection\r\n";
+                        stream.write_all(reply.as_bytes()).await?;
+                    }
+                }
+                continue;
+            }
+
+            if upper.starts_with("STOR") {
+                let name = line.trim_end().splitn(2, ' ').nth(1).unwrap_or("upload").to_string();
+                let open = "150 opening data connection\r\n";
+                stream.write_all(open.as_bytes()).await?;
+                record(&runtime, local, peer, open.as_bytes());
+                if let Some(listener) = pasv.take() {
+                    if let Some(data) = accept_data(&listener).await {
+                        let bytes = read_all(data, &runtime, peer, local).await;
+                        save_upload(&runtime, "ftp", "stor", &bytes, peer);
+                        runtime.sink.emit(
+                            Event::new(EventKind::FileTransfer, "ftp", format!("STOR {name}"))
+                                .peer(peer)
+                                .with("bytes_in", bytes.len() as u64),
+                        );
+                    }
+                }
+                let done = "226 transfer complete\r\n";
+                stream.write_all(done.as_bytes()).await?;
+                record(&runtime, local, peer, done.as_bytes());
+                continue;
+            }
+
+            if upper.starts_with("RETR") {
+                let open = "150 opening data connection\r\n";
+                stream.write_all(open.as_bytes()).await?;
+                if let Some(listener) = pasv.take() {
+                    if let Some(mut data) = accept_data(&listener).await {
+                        let payload = b"MZ\x90\x00 canopy fake payload\n";
+                        let _ = data.write_all(payload).await;
+                        record(&runtime, local, peer, payload);
+                    }
+                }
+                let done = "226 transfer complete\r\n";
+                stream.write_all(done.as_bytes()).await?;
+                continue;
+            }
+
+            if upper.starts_with("QUIT") {
+                let bye = "221 goodbye\r\n";
+                stream.write_all(bye.as_bytes()).await?;
+                record(&runtime, local, peer, bye.as_bytes());
+                return Ok(());
+            }
+
+            if let Some(reply) = ftp_reply_for(&line) {
+                stream.write_all(reply.as_bytes()).await?;
+                record(&runtime, local, peer, reply.as_bytes());
+            }
+        }
+    }
+}
+
+async fn serve_line<S>(
     mut stream: S,
     peer: SocketAddr,
     local: SocketAddr,
@@ -282,12 +612,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let greeting = match service {
-        Service::Smtp => Some(smtp_greeting("mail.local")),
-        Service::Ftp => Some(ftp_greeting().to_string()),
         Service::Irc => Some(irc_greeting("guest", "irc.local")),
         Service::Imap => Some(imap_greeting().to_string()),
         Service::Pop3 => Some(pop3_greeting().to_string()),
-        Service::Catchall => catchall_banner(local.port()).map(|banner| banner.to_string()),
         _ => None,
     };
     if let Some(greeting) = greeting {
@@ -295,100 +622,78 @@ where
         record(&runtime, local, peer, greeting.as_bytes());
     }
 
+    let mut lines = LineBuf::default();
+    let mut buffer = vec![0u8; 8 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        record(&runtime, peer, local, &buffer[..read]);
+        let kind = match service {
+            Service::Irc => EventKind::IrcLine,
+            _ => EventKind::MailMessage,
+        };
+        runtime.sink.emit(
+            Event::new(kind, service.name(), format!("{read} bytes"))
+                .peer(peer)
+                .with("bytes_in", read as u64),
+        );
+
+        lines.push(&buffer[..read]);
+        while let Some(line) = lines.next_line() {
+            let reply = match service {
+                Service::Irc => irc_reply_for(&line, "irc.local"),
+                Service::Imap => imap_reply_for(&line),
+                Service::Pop3 => pop3_reply_for(&line),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                stream.write_all(reply.as_bytes()).await?;
+                record(&runtime, local, peer, reply.as_bytes());
+            }
+            if line.to_ascii_uppercase().starts_with("QUIT")
+                || line.to_ascii_uppercase().contains("LOGOUT")
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn serve_raw<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    service: Service,
+    runtime: Arc<Runtime>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(banner) = catchall_banner(local.port()) {
+        stream.write_all(banner.as_bytes()).await?;
+        record(&runtime, local, peer, banner.as_bytes());
+    }
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
             return Ok(());
         }
-        let payload = &buffer[..read];
-        record(&runtime, peer, local, payload);
-
-        let mut out: Vec<u8> = Vec::new();
-        let mut close = false;
-
-        match service {
-            Service::Http | Service::Https => {
-                if let Some(request) = parse_request_line(payload) {
-                    let host = request.host.clone().unwrap_or_default();
-                    if !host.is_empty() && !runtime.config.answers_locally(&host) {
-                        runtime.sink.emit(
-                            Event::new(
-                                EventKind::Connection,
-                                "forward",
-                                format!("forwarding to {host}"),
-                            )
-                            .peer(peer)
-                            .with("host", host.clone()),
-                        );
-                        forward(&mut stream, &host, local.port(), payload, &runtime).await?;
-                        return Ok(());
-                    }
-                    runtime.sink.emit(
-                        Event::new(
-                            EventKind::HttpRequest,
-                            "http",
-                            format!("{} {}", request.method, request.path),
-                        )
-                        .peer(peer)
-                        .with("host", request.host.clone().unwrap_or_default())
-                        .with("user_agent", request.user_agent.clone().unwrap_or_default())
-                        .with("bytes_in", read),
-                    );
-                    out = render_response(&runtime.config.rules, &request.path);
-                }
-                close = true;
-            }
-            Service::Smtp | Service::Ftp | Service::Irc | Service::Imap | Service::Pop3 => {
-                let text = String::from_utf8_lossy(payload).to_string();
-                for line in text.lines() {
-                    let reply = match service {
-                        Service::Smtp => smtp_reply_for(line),
-                        Service::Ftp => ftp_reply_for(line),
-                        Service::Irc => irc_reply_for(line, "irc.local"),
-                        Service::Imap => imap_reply_for(line),
-                        Service::Pop3 => pop3_reply_for(line),
-                        _ => None,
-                    };
-                    if let Some(reply) = reply {
-                        out.extend_from_slice(reply.as_bytes());
-                    }
-                    if line.to_ascii_uppercase().starts_with("QUIT") {
-                        close = true;
-                    }
-                }
-                let kind = match service {
-                    Service::Smtp | Service::Imap | Service::Pop3 => EventKind::MailMessage,
-                    Service::Ftp => EventKind::FileTransfer,
-                    _ => EventKind::IrcLine,
-                };
-                runtime.sink.emit(
-                    Event::new(kind, service.name(), format!("{read} bytes"))
-                        .peer(peer)
-                        .with("bytes_in", read),
-                );
-            }
-            _ => {
-                runtime.sink.emit(
-                    Event::new(
-                        EventKind::RawPayload,
-                        service.name(),
-                        format!("{read} bytes on port {}", local.port()),
-                    )
-                    .peer(peer)
-                    .with("bytes_in", read),
-                );
-            }
+        record(&runtime, peer, local, &buffer[..read]);
+        if let Some(dump) = runtime.dump.as_ref() {
+            let _ = dump.save(service.name(), "raw", &buffer[..read]);
         }
-
-        if !out.is_empty() {
-            stream.write_all(&out).await?;
-            stream.flush().await?;
-            record(&runtime, local, peer, &out);
-        }
-        if close {
-            return Ok(());
-        }
+        runtime.sink.emit(
+            Event::new(
+                EventKind::RawPayload,
+                service.name(),
+                format!("{read} bytes on port {}", local.port()),
+            )
+            .peer(peer)
+            .with("bytes_in", read as u64),
+        );
     }
 }
 
@@ -414,9 +719,94 @@ where
     Ok(())
 }
 
+async fn open_pasv(ip: IpAddr) -> Option<(TcpListener, String)> {
+    let IpAddr::V4(v4) = ip else {
+        return None;
+    };
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let octets = v4.octets();
+    let reply = format!(
+        "227 Entering Passive Mode ({},{},{},{},{},{})\r\n",
+        octets[0],
+        octets[1],
+        octets[2],
+        octets[3],
+        port >> 8,
+        port & 0xFF
+    );
+    Some((listener, reply))
+}
+
+async fn accept_data(listener: &TcpListener) -> Option<TcpStream> {
+    tokio::time::timeout(DATA_WAIT, listener.accept()).await.ok()?.ok().map(|(s, _)| s)
+}
+
+async fn read_all(
+    mut stream: TcpStream,
+    runtime: &Runtime,
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        match tokio::time::timeout(DATA_WAIT, stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                record(runtime, peer, local, &buffer[..n]);
+                out.extend_from_slice(&buffer[..n]);
+                if out.len() >= MAX_BODY {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+    out
+}
+
+fn save_upload(runtime: &Runtime, service: &str, kind: &str, data: &[u8], peer: SocketAddr) {
+    if data.is_empty() {
+        return;
+    }
+    if let Some(dump) = runtime.dump.as_ref() {
+        if let Ok(saved) = dump.save(service, kind, data) {
+            runtime.sink.emit(
+                Event::new(EventKind::FileTransfer, service, "upload saved")
+                    .peer(peer)
+                    .with("path", saved.path)
+                    .with("sha256", saved.sha256)
+                    .with("bytes_in", saved.bytes as u64),
+            );
+        }
+    }
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
 fn record(runtime: &Runtime, from: SocketAddr, to: SocketAddr, payload: &[u8]) {
     if let Some(capture) = runtime.capture.as_ref() {
         capture.record(from, to, Transport::Tcp, payload);
+    }
+}
+
+#[derive(Default)]
+struct LineBuf {
+    pending: Vec<u8>,
+}
+
+impl LineBuf {
+    fn push(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+    }
+
+    fn next_line(&mut self) -> Option<String> {
+        let pos = self.pending.iter().position(|b| *b == b'\n')?;
+        let line: Vec<u8> = self.pending.drain(..=pos).collect();
+        Some(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string())
     }
 }
 
@@ -424,7 +814,7 @@ fn record(runtime: &Runtime, from: SocketAddr, to: SocketAddr, payload: &[u8]) {
 mod tests {
     use super::*;
     use canopy_core::NullSink;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     fn runtime_for(config: Config) -> Arc<Runtime> {
         Arc::new(Runtime {
@@ -432,6 +822,8 @@ mod tests {
             sink: Arc::new(NullSink),
             capture: None,
             authority: Arc::new(Authority::generate("Canopy Test Root").unwrap()),
+            dump: None,
+            stats: Arc::new(Stats::new()),
         })
     }
 
@@ -441,6 +833,17 @@ mod tests {
         let rules = parse_rules(raw).unwrap();
         assert_eq!(rules.http.len(), 1);
         assert_eq!(rules.http[0].path, "/gate.php");
+    }
+
+    #[test]
+    fn line_buf_splits_on_newlines_and_keeps_remainder() {
+        let mut buf = LineBuf::default();
+        buf.push(b"USER a\r\nPASS b\r\nPAR");
+        assert_eq!(buf.next_line().as_deref(), Some("USER a"));
+        assert_eq!(buf.next_line().as_deref(), Some("PASS b"));
+        assert_eq!(buf.next_line(), None);
+        buf.push(b"T\r\n");
+        assert_eq!(buf.next_line().as_deref(), Some("PART"));
     }
 
     #[tokio::test]
@@ -454,7 +857,10 @@ mod tests {
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(b"GET /anything HTTP/1.1\r\nHost: gate.example\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"GET /anything HTTP/1.1\r\nHost: gate.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         server.await.unwrap();
@@ -462,29 +868,132 @@ mod tests {
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
         assert!(text.contains("Content-Length:"));
+        assert!(text.contains("Connection: close"));
     }
 
     #[tokio::test]
-    async fn an_smtp_session_is_greeted_and_answered() {
-        let runtime = runtime_for(Config::default());
+    async fn a_post_body_is_dumped_to_disk() {
+        let dir = std::env::temp_dir().join(format!("canopy-gw-dump-{}", std::process::id()));
+        let mut config = Config::default();
+        config.dump = Some(dir.clone());
+        let dump = Arc::new(Dump::new(&dir).unwrap());
+        let runtime = Arc::new(Runtime {
+            config: Arc::new(config),
+            sink: Arc::new(NullSink),
+            capture: None,
+            authority: Arc::new(Authority::generate("t").unwrap()),
+            dump: Some(dump.clone()),
+            stats: Arc::new(Stats::new()),
+        });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ = handle(stream, peer, Service::Http, runtime).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let body = "id=0001&stage=exfil";
+        let req = format!(
+            "POST /gate.php HTTP/1.1\r\nHost: gate.example\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dump.count(), 1);
+        let saved: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        let found = saved.iter().any(|e| std::fs::read(e.path()).unwrap() == body.as_bytes());
+        assert!(found, "post body not found on disk");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ftp_upload_travels_over_the_data_channel() {
+        let dir = std::env::temp_dir().join(format!("canopy-ftp-dump-{}", std::process::id()));
+        let mut config = Config::default();
+        config.dump = Some(dir.clone());
+        let dump = Arc::new(Dump::new(&dir).unwrap());
+        let runtime = Arc::new(Runtime {
+            config: Arc::new(config),
+            sink: Arc::new(NullSink),
+            capture: None,
+            authority: Arc::new(Authority::generate("t").unwrap()),
+            dump: Some(dump.clone()),
+            stats: Arc::new(Stats::new()),
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ = handle(stream, peer, Service::Ftp, runtime).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        client.read(&mut buf).await.unwrap(); // greeting
+        client.write_all(b"USER a\r\n").await.unwrap();
+        client.read(&mut buf).await.unwrap();
+        client.write_all(b"PASV\r\n").await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        let reply = String::from_utf8_lossy(&buf[..n]).to_string();
+        let data_port = parse_pasv_port(&reply).unwrap_or_else(|| panic!("pasv reply was: {reply:?}"));
+        client.write_all(b"STOR loot.bin\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut data = TcpStream::connect((Ipv4Addr::LOCALHOST, data_port)).await.unwrap();
+        data.write_all(b"stolen-secret-bytes").await.unwrap();
+        drop(data);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(dump.count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn parse_pasv_port(reply: &str) -> Option<u16> {
+        let start = reply.find('(')?;
+        let end = reply.find(')')?;
+        let nums: Vec<u16> =
+            reply[start + 1..end].split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if nums.len() == 6 {
+            Some((nums[4] << 8) | nums[5])
+        } else {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn an_smtp_message_is_captured() {
+        let dir = std::env::temp_dir().join(format!("canopy-smtp-dump-{}", std::process::id()));
+        let mut config = Config::default();
+        config.dump = Some(dir.clone());
+        let dump = Arc::new(Dump::new(&dir).unwrap());
+        let runtime = Arc::new(Runtime {
+            config: Arc::new(config),
+            sink: Arc::new(NullSink),
+            capture: None,
+            authority: Arc::new(Authority::generate("t").unwrap()),
+            dump: Some(dump.clone()),
+            stats: Arc::new(Stats::new()),
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             let _ = handle(stream, peer, Service::Smtp, runtime).await;
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let mut greeting = [0u8; 64];
-        let read = client.read(&mut greeting).await.unwrap();
-        assert!(String::from_utf8_lossy(&greeting[..read]).starts_with("220 "));
-        client.write_all(b"EHLO victim\r\nQUIT\r\n").await.unwrap();
-        let mut rest = Vec::new();
-        client.read_to_end(&mut rest).await.unwrap();
-        server.await.unwrap();
-        let text = String::from_utf8_lossy(&rest);
-        assert!(text.contains("250-"));
-        assert!(text.contains("221 "));
+        let mut buf = [0u8; 256];
+        client.read(&mut buf).await.unwrap();
+        for line in ["EHLO x\r\n", "MAIL FROM:<a@b>\r\n", "RCPT TO:<c@d>\r\n", "DATA\r\n"] {
+            client.write_all(line.as_bytes()).await.unwrap();
+            let _ = client.read(&mut buf).await.unwrap();
+        }
+        client.write_all(b"Subject: hi\r\n\r\nexfiltrated body\r\n.\r\nQUIT\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(dump.count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -508,10 +1017,7 @@ mod tests {
 
         let mut buffer = [0u8; 512];
         let read =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.recv(&mut buffer))
-                .await
-                .unwrap()
-                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer)).await.unwrap().unwrap();
         let response = &buffer[..read];
         assert_eq!(&response[0..2], &[0xAB, 0xCD]);
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);

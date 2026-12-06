@@ -1,13 +1,19 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DnsRule {
     pub host: String,
     #[serde(default)]
     pub answer: Option<IpAddr>,
     #[serde(default)]
     pub nxdomain: bool,
+    #[serde(default)]
+    pub cname: Option<String>,
+    #[serde(default)]
+    pub mx: Option<String>,
+    #[serde(default)]
+    pub txt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,8 +71,8 @@ mod tests {
     fn rules() -> RuleSet {
         RuleSet {
             dns: vec![
-                DnsRule { host: "*.example".into(), answer: None, nxdomain: false },
-                DnsRule { host: "blocked.test".into(), answer: None, nxdomain: true },
+                DnsRule { host: "*.example".into(), ..Default::default() },
+                DnsRule { host: "blocked.test".into(), nxdomain: true, ..Default::default() },
             ],
             http: vec![
                 HttpRule {

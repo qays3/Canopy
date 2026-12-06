@@ -1,5 +1,6 @@
 mod args;
 mod gateway;
+mod manual;
 mod report;
 
 use clap::Parser;
@@ -27,6 +28,16 @@ fn run(args: args::Args) -> anyhow::Result<ExitCode> {
     }
     if let Some(path) = args.export_ca.clone() {
         return report::export_ca(&path);
+    }
+    if let Some(topic) = args.man.clone() {
+        return report::man(&topic);
+    }
+    if args.examples {
+        println!("{}", manual::examples());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(code) = args.explain.clone() {
+        return report::explain(&code);
     }
     gateway::start(args)
 }

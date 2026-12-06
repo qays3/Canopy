@@ -37,6 +37,8 @@ pub struct Config {
     pub answer_with: IpAddr,
     pub rules: RuleSet,
     pub passthrough_acknowledged: bool,
+    pub dump: Option<PathBuf>,
+    pub summary: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -51,6 +53,8 @@ impl Default for Config {
             answer_with: IpAddr::V4(Ipv4Addr::new(10, 66, 0, 1)),
             rules: RuleSet::default(),
             passthrough_acknowledged: false,
+            dump: None,
+            summary: None,
         }
     }
 }
