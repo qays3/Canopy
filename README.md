@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/qays3/Canopy/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/qays3/Canopy?color=6e40c9&label=release" alt="release"></a>
-  <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="license">
   <img src="https://img.shields.io/badge/rust-2021-CE422B?logo=rust&logoColor=white" alt="rust">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-555" alt="platform">
 </p>
@@ -634,6 +634,6 @@ Worth reading before adding a handler. Studied, not copied.
 - No real malware in the repository, in issues, or in tests.
 - Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before opening a pull request.
 
-License: Apache-2.0.
+License: MIT.
 
 Canopy is for defensive research and analysis labs. The authors accept no liability for misuse or for running hostile software on an inadequately isolated network.
