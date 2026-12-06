@@ -1,10 +1,27 @@
-# Canopy
+<h1 align="center">Canopy</h1>
 
-> A fake internet for malware analysis labs. One binary that answers DNS, HTTP, HTTPS, SMTP, FTP, IRC and anything else a sample reaches for, so the sample behaves as if it were online while nothing ever leaves the machine.
+<p align="center">
+  A fake internet for malware analysis labs. One binary that answers DNS, HTTP, HTTPS, SMTP, FTP, IRC and anything else a sample reaches for, so the sample behaves as if it were online while nothing ever leaves the machine.
+</p>
 
-**Release:** https://github.com/qays3/Canopy/releases/tag/v0.1.0
+<p align="center">
+  <a href="https://github.com/qays3/Canopy/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/qays3/Canopy?color=6e40c9&label=release" alt="release"></a>
+  <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+  <img src="https://img.shields.io/badge/rust-2021-CE422B?logo=rust&logoColor=white" alt="rust">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-555" alt="platform">
+</p>
 
-> **Safety notice:** Canopy is built to sit in front of hostile software. Run it on an isolated network. `passthrough` mode sends real traffic to the real internet and refuses to start without an explicit flag.
+<p align="center">
+  <img src="https://img.shields.io/badge/DNS-6e40c9" alt="dns">
+  <img src="https://img.shields.io/badge/HTTP%2FHTTPS-6e40c9" alt="http">
+  <img src="https://img.shields.io/badge/TLS%20intercept-6e40c9" alt="tls">
+  <img src="https://img.shields.io/badge/SMTP%20%7C%20FTP%20%7C%20IRC-6e40c9" alt="protocols">
+  <img src="https://img.shields.io/badge/PCAPNG-6e40c9" alt="pcapng">
+  <img src="https://img.shields.io/badge/YARA-6e40c9" alt="yara">
+  <img src="https://img.shields.io/badge/Sigma-6e40c9" alt="sigma">
+</p>
+
+**Safety:** Canopy sits in front of hostile software. Run it on an isolated network. `passthrough` mode sends real traffic to the real internet and refuses to start without an explicit flag.
 
 ---
 
