@@ -16,7 +16,7 @@ pub enum ModeArg {
     version
 )]
 #[command(group(
-    ArgGroup::new("action").multiple(false).args(["list_services", "rules_check", "export_ca", "man", "examples", "explain"])
+    ArgGroup::new("action").multiple(false).args(["list_services", "rules_check", "export_ca", "man", "examples", "explain", "sync_rules"])
 ))]
 pub struct Args {
     #[arg(short = 's', long, value_name = "LIST", value_delimiter = ',')]
@@ -36,6 +36,15 @@ pub struct Args {
 
     #[arg(short = 'r', long, value_name = "PATH")]
     pub rules: Option<PathBuf>,
+
+    #[arg(long, value_name = "SELECTOR")]
+    pub scan: Option<String>,
+
+    #[arg(long, value_name = "DIR", default_value = "./rules")]
+    pub rules_dir: PathBuf,
+
+    #[arg(long, value_name = "WHICH")]
+    pub sync_rules: Option<String>,
 
     #[arg(short = 'c', long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -65,6 +74,9 @@ pub struct Args {
     pub i_understand_the_risk: bool,
 
     #[arg(long)]
+    pub kill_conflicts: bool,
+
+    #[arg(long)]
     pub list_services: bool,
 
     #[arg(long, value_name = "PATH")]
@@ -78,6 +90,21 @@ pub struct Args {
 
     #[arg(long, value_name = "CODE")]
     pub explain: Option<String>,
+
+    #[arg(long, value_name = "DIR")]
+    pub log_dir: Option<PathBuf>,
+
+    #[arg(long)]
+    pub hexdump: bool,
+
+    #[arg(long, value_name = "SECS", default_value = "0")]
+    pub stats_interval: u64,
+
+    #[arg(long)]
+    pub no_banner: bool,
+
+    #[arg(long)]
+    pub no_color: bool,
 
     #[arg(long)]
     pub json: bool,

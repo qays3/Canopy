@@ -10,10 +10,14 @@ use canopy_proto::{
     pop3_reply_for, qtype_name, render_response, smtp_greeting, smtp_reply_for, tftp_opcode,
     wants_keep_alive,
 };
+use crate::term;
 use canopy_tls::{Authority, SniResolver};
+use std::fs::File;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -30,24 +34,63 @@ pub struct Runtime {
     pub authority: Arc<Authority>,
     pub dump: Option<Arc<Dump>>,
     pub stats: Arc<Stats>,
+    pub human_output: bool,
+}
+
+struct LogWriters {
+    jsonl: File,
+    human: File,
 }
 
 struct CliSink {
     json: bool,
+    quiet: bool,
+    color: bool,
+    hexdump: bool,
     stats: Arc<Stats>,
+    logs: Option<Mutex<LogWriters>>,
+}
+
+impl CliSink {
+    fn open_logs(dir: &Path) -> anyhow::Result<Mutex<LogWriters>> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating log dir {}", dir.display()))?;
+        let jsonl = File::create(dir.join("events.jsonl"))?;
+        let human = File::create(dir.join("canopy.log"))?;
+        Ok(Mutex::new(LogWriters { jsonl, human }))
+    }
+
+    fn write_logs(&self, event: &Event) {
+        let Some(lock) = self.logs.as_ref() else { return };
+        let Ok(mut writers) = lock.lock() else { return };
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = writeln!(writers.jsonl, "{line}");
+        }
+        let plain = term::render_event(event, false);
+        let _ = writeln!(writers.human, "{}", plain.trim_start());
+    }
 }
 
 impl EventSink for CliSink {
     fn emit(&self, event: Event) {
         self.stats.record(&event);
+        self.write_logs(&event);
         if self.json {
             if let Ok(line) = serde_json::to_string(&event) {
                 println!("{line}");
             }
-        } else if event.kind == EventKind::Error {
-            tracing::warn!(service = %event.service, "{}", event.summary);
-        } else {
-            tracing::info!(service = %event.service, kind = ?event.kind, "{}", event.summary);
+            return;
+        }
+        if self.quiet && event.kind != EventKind::Error {
+            return;
+        }
+        println!("{}", term::render_event(&event, self.color));
+        if self.hexdump {
+            if let Some(payload) = event.payload.as_ref() {
+                if !payload.is_empty() {
+                    print!("{}", term::hexdump(payload, 512));
+                }
+            }
         }
     }
 }
@@ -60,8 +103,27 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
         ServiceSet::parse_list(&args.services).map_err(|name| anyhow!("unknown service: {name}"))?
     };
 
+    preflight_check(&args, &services);
+
+    let color = term::color_enabled();
+    if !args.json && !args.quiet && !args.no_banner {
+        term::banner(env!("CARGO_PKG_VERSION"), color);
+    }
+
+    let logs = match args.log_dir.as_ref() {
+        Some(dir) => Some(CliSink::open_logs(dir)?),
+        None => None,
+    };
+
     let stats = Arc::new(Stats::new());
-    let sink: Arc<dyn EventSink> = Arc::new(CliSink { json: args.json, stats: stats.clone() });
+    let sink: Arc<dyn EventSink> = Arc::new(CliSink {
+        json: args.json,
+        quiet: args.quiet,
+        color,
+        hexdump: args.hexdump,
+        stats: stats.clone(),
+        logs,
+    });
     let capture = match config.capture.as_ref() {
         Some(path) => Some(Arc::new(Capture::create(path)?)),
         None => None,
@@ -78,11 +140,64 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
         authority: Arc::new(Authority::generate("Canopy Root")?),
         dump,
         stats,
+        human_output: !args.json && !args.quiet,
     });
 
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    tokio_runtime.block_on(serve(runtime, services, args.extra_port.clone()))?;
+    tokio_runtime.block_on(serve(runtime, services, args.extra_port.clone(), args.stats_interval))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn spawn_ticker(runtime: Arc<Runtime>, secs: u64) {
+    if secs == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(secs));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let packets = runtime.capture.as_ref().map(|c| c.packets()).unwrap_or(0);
+            let artifacts = runtime.dump.as_ref().map(|d| d.count()).unwrap_or(0);
+            let snapshot = runtime.stats.snapshot(artifacts, packets);
+            println!("{}", term::ticker_line(&snapshot));
+        }
+    });
+}
+
+fn preflight_check(args: &Args, services: &ServiceSet) {
+    let bind: Option<IpAddr> = args.bind.parse().ok();
+    let _ = bind;
+    let mut tcp = Vec::new();
+    let mut udp = Vec::new();
+    for service in services.iter() {
+        if service == Service::Catchall {
+            continue;
+        }
+        if service.is_udp() {
+            udp.push(service.port());
+        } else {
+            tcp.push(service.port());
+        }
+    }
+    for port in &args.extra_port {
+        tcp.push(*port);
+    }
+
+    let conflicts = crate::preflight::find(&tcp, &udp);
+    if conflicts.is_empty() {
+        return;
+    }
+    crate::preflight::print(&conflicts);
+
+    let kill = args.kill_conflicts || crate::preflight::prompt_yes();
+    if !kill {
+        eprintln!("leaving them alone, canopy will bind only the free ports");
+        return;
+    }
+    let killed = crate::preflight::kill(&conflicts);
+    eprintln!("killed {killed} process(es)");
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 fn build_config(args: &Args) -> anyhow::Result<Config> {
@@ -136,6 +251,7 @@ async fn serve(
     runtime: Arc<Runtime>,
     services: ServiceSet,
     extra_ports: Vec<u16>,
+    stats_interval: u64,
 ) -> anyhow::Result<()> {
     let mut bound = 0usize;
     for service in services.iter() {
@@ -180,6 +296,8 @@ async fn serve(
         return Err(anyhow!("no listener could be bound, try a higher port or more privileges"));
     }
 
+    spawn_ticker(runtime.clone(), stats_interval);
+
     tokio::signal::ctrl_c().await?;
     shutdown(&runtime);
     Ok(())
@@ -204,6 +322,9 @@ fn shutdown(runtime: &Runtime) {
                 );
             }
         }
+    }
+    if runtime.human_output {
+        print!("{}", term::summary_block(&snapshot));
     }
 }
 
@@ -409,7 +530,8 @@ where
                                     .peer(peer)
                                     .with("path", saved.path)
                                     .with("sha256", saved.sha256)
-                                    .with("bytes_in", saved.bytes as u64),
+                                    .with("bytes_in", saved.bytes as u64)
+                                    .payload(body),
                             );
                         }
                     }
@@ -550,7 +672,8 @@ where
             }
 
             if upper.starts_with("STOR") {
-                let name = line.trim_end().splitn(2, ' ').nth(1).unwrap_or("upload").to_string();
+                let name =
+                    line.trim_end().split_once(' ').map(|x| x.1).unwrap_or("upload").to_string();
                 let open = "150 opening data connection\r\n";
                 stream.write_all(open.as_bytes()).await?;
                 record(&runtime, local, peer, open.as_bytes());
@@ -692,7 +815,8 @@ where
                 format!("{read} bytes on port {}", local.port()),
             )
             .peer(peer)
-            .with("bytes_in", read as u64),
+            .with("bytes_in", read as u64)
+            .payload(&buffer[..read]),
         );
     }
 }
@@ -777,7 +901,8 @@ fn save_upload(runtime: &Runtime, service: &str, kind: &str, data: &[u8], peer: 
                     .peer(peer)
                     .with("path", saved.path)
                     .with("sha256", saved.sha256)
-                    .with("bytes_in", saved.bytes as u64),
+                    .with("bytes_in", saved.bytes as u64)
+                    .payload(data),
             );
         }
     }
@@ -824,6 +949,7 @@ mod tests {
             authority: Arc::new(Authority::generate("Canopy Test Root").unwrap()),
             dump: None,
             stats: Arc::new(Stats::new()),
+            human_output: false,
         })
     }
 
@@ -884,6 +1010,7 @@ mod tests {
             authority: Arc::new(Authority::generate("t").unwrap()),
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
+            human_output: false,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -923,6 +1050,7 @@ mod tests {
             authority: Arc::new(Authority::generate("t").unwrap()),
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
+            human_output: false,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -939,7 +1067,8 @@ mod tests {
         client.write_all(b"PASV\r\n").await.unwrap();
         let n = client.read(&mut buf).await.unwrap();
         let reply = String::from_utf8_lossy(&buf[..n]).to_string();
-        let data_port = parse_pasv_port(&reply).unwrap_or_else(|| panic!("pasv reply was: {reply:?}"));
+        let data_port =
+            parse_pasv_port(&reply).unwrap_or_else(|| panic!("pasv reply was: {reply:?}"));
         client.write_all(b"STOR loot.bin\r\n").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut data = TcpStream::connect((Ipv4Addr::LOCALHOST, data_port)).await.unwrap();
@@ -975,6 +1104,7 @@ mod tests {
             authority: Arc::new(Authority::generate("t").unwrap()),
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
+            human_output: false,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1016,8 +1146,10 @@ mod tests {
         client.send_to(&query, addr).await.unwrap();
 
         let mut buffer = [0u8; 512];
-        let read =
-            tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer)).await.unwrap().unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
         let response = &buffer[..read];
         assert_eq!(&response[0..2], &[0xAB, 0xCD]);
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);

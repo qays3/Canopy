@@ -70,17 +70,26 @@ COMMON OPTIONS
     -m, --mode <mode>         isolated (default), controlled, passthrough
     -b, --bind <address>      listen address, default 0.0.0.0
         --answer-with <ip>    address DNS hands out, default 10.66.0.1
-    -r, --rules <path>        TOML rule file
+    -r, --rules <path>        TOML rule file, or *, sigma, yara to scan with
+        --scan <selector>     load detection rules (* sigma yara or a path)
+        --rules-dir <dir>     where synced rules live, default ./rules
         --capture <path>      write a PCAPNG capture
         --dump <dir>          save what samples upload into this directory
         --summary <path>      write a run summary JSON on exit
+        --log-dir <dir>       write events.jsonl and canopy.log into this dir
+        --hexdump             print a hexdump of every captured payload
+        --stats-interval <s>  print a live traffic line every s seconds
         --json                emit events as newline delimited JSON
     -q, --quiet               errors only
+        --no-banner           skip the startup logo
+        --no-color            disable colored output
 
 ACTIONS
+        --sync-rules <which>  download rules into ./rules: all, sigma, or yara
         --list-services       print the service table and exit
         --rules-check <path>  parse a rule file, print what it holds, exit
         --export-ca <path>    write the root certificate and exit
+        --kill-conflicts      kill whatever holds the ports, then bind
         --man [topic]         this manual, or one topic, or "list"
         --examples            copy and paste recipes
         --explain <code>      what an exit code means
@@ -108,6 +117,15 @@ Save everything a sample uploads and write a summary at the end:
 Use your own C2 domain, pin it, and watch the beacons:
 
     canopy --rules=./rules/qayssarayra.toml --dump=./loot
+
+Watch traffic live with hexdumps and a running counter, keep log files:
+
+    canopy --services=http,https,dns --hexdump --stats-interval=5 --log-dir=./logs
+
+Download SigmaHQ and YARAhub rules once, then scan uploads against them:
+
+    canopy --sync-rules=all
+    canopy --services=http,ftp,smtp --scan=yara --dump=./loot
 
 Export the root certificate so the lab image can trust intercepted HTTPS:
 
@@ -365,9 +383,12 @@ const EXITCODES: &str = r#"
 
 const TROUBLESHOOTING: &str = r#"
 "cannot bind 0.0.0.0:53"
-    Another process owns the port. On Linux a resolver such as
-    systemd-resolved often holds 53. Stop it, or drop dns from --services
-    and test the rest, or bind a free interface.
+    Another process owns the port. On startup Canopy lists every port it
+    wants that is already taken, with the pid and process name, and asks
+    whether to kill them. Answer yes, or pass --kill-conflicts to skip the
+    prompt, or stop the owner yourself. A common holder of 53 on Linux is
+    systemd-resolved, and a leftover canopy from an earlier run holds all
+    of them.
 
 "no listener could be bound"
     Every requested port was taken or needs privileges. Ports under 1024

@@ -15,10 +15,13 @@ anyhow = { workspace = true }
 canopy-capture = { workspace = true }
 canopy-core = { workspace = true }
 canopy-proto = { workspace = true }
+canopy-rules = { workspace = true }
 canopy-tls = { workspace = true }
 clap = { workspace = true }
+netstat2 = "0.11.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sysinfo = "0.36.1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "signal"] }
 tokio-rustls = { workspace = true }
 toml = { workspace = true }

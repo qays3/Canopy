@@ -21,6 +21,7 @@ pub enum EventKind {
     IrcLine,
     RawPayload,
     TlsHandshake,
+    Detection,
     Error,
 }
 
@@ -34,6 +35,8 @@ pub struct Event {
     pub summary: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    pub payload: Option<Vec<u8>>,
 }
 
 impl Event {
@@ -46,7 +49,13 @@ impl Event {
             peer: None,
             summary: summary.into(),
             data: BTreeMap::new(),
+            payload: None,
         }
+    }
+
+    pub fn payload(mut self, bytes: &[u8]) -> Self {
+        self.payload = Some(bytes.to_vec());
+        self
     }
 
     pub fn peer(mut self, peer: SocketAddr) -> Self {

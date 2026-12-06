@@ -42,6 +42,23 @@ pub fn export_ca(path: &Path) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn sync_rules(dir: &Path, which: &str) -> anyhow::Result<ExitCode> {
+    let Some(which) = canopy_rules::Which::parse(which) else {
+        eprintln!("canopy: --sync-rules takes all, sigma, or yara");
+        return Ok(ExitCode::from(2));
+    };
+    println!("downloading rules into {}", dir.display());
+    let report = canopy_rules::sync(dir, which)?;
+    println!(
+        "done: {} sigma rules in {}/sigma, {} yara rules in {}/yara",
+        report.sigma,
+        dir.display(),
+        report.yara,
+        dir.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn man(topic: &str) -> anyhow::Result<ExitCode> {
     if topic == "overview" {
         println!("{}", manual::overview());

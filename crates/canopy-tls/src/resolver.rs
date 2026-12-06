@@ -26,7 +26,12 @@ impl SniResolver {
 
     pub fn server_config(authority: Arc<Authority>, fallback_name: &str) -> Arc<ServerConfig> {
         let resolver = Arc::new(Self::new(authority, fallback_name));
-        let config = ServerConfig::builder().with_no_client_auth().with_cert_resolver(resolver);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the default protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
         Arc::new(config)
     }
 
