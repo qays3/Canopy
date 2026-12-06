@@ -2,9 +2,7 @@
 
 > A fake internet for malware analysis labs. One binary that answers DNS, HTTP, HTTPS, SMTP, FTP, IRC and anything else a sample reaches for, so the sample behaves as if it were online while nothing ever leaves the machine.
 
-**Status:** Working. Written from scratch in Rust. DNS, HTTP, HTTPS with on the fly certificates, SMTP, IMAP, POP3, FTP, TFTP, IRC and the catch all are implemented, with packet capture, controlled mode forwarding, colored live output, log files, and a Sigma and YARA scanning layer.
-
-**Releases:** https://github.com/qays3/Canopy/releases/tag/v0.1.0
+**Release:** https://github.com/qays3/Canopy/releases/tag/v0.1.0
 
 > **Safety notice:** Canopy is built to sit in front of hostile software. Run it on an isolated network. `passthrough` mode sends real traffic to the real internet and refuses to start without an explicit flag.
 
