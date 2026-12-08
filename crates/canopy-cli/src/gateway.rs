@@ -35,6 +35,8 @@ pub struct Runtime {
     pub dump: Option<Arc<Dump>>,
     pub stats: Arc<Stats>,
     pub human_output: bool,
+    pub yara: Option<Arc<canopy_rules::YaraSet>>,
+    pub sigma: Option<Arc<canopy_rules::SigmaSet>>,
 }
 
 struct LogWriters {
@@ -96,7 +98,34 @@ impl EventSink for CliSink {
 }
 
 pub fn start(args: Args) -> anyhow::Result<ExitCode> {
-    let config = build_config(&args)?;
+    let mut config = build_config(&args)?;
+    let run = canopy_core::run_id();
+    let mut log_dir = args.log_dir.clone();
+
+    if let Some(base) = args.dump.clone() {
+        let run_dir = base.join(&run);
+        std::fs::create_dir_all(&run_dir)
+            .with_context(|| format!("creating {}", run_dir.display()))?;
+        config.dump = Some(run_dir);
+    }
+    if let Some(base) = log_dir.clone() {
+        let run_dir = base.join(&run);
+        std::fs::create_dir_all(&run_dir)
+            .with_context(|| format!("creating {}", run_dir.display()))?;
+        log_dir = Some(run_dir);
+    }
+    let run_folder = config.dump.clone().or_else(|| log_dir.clone());
+    if config.capture.is_none() && !args.no_capture {
+        if let Some(folder) = run_folder.as_ref() {
+            config.capture = Some(folder.join("capture.pcapng"));
+        }
+    }
+    if config.summary.is_none() {
+        if let Some(folder) = run_folder.as_ref() {
+            config.summary = Some(folder.join("summary.json"));
+        }
+    }
+
     let services = if args.services.is_empty() {
         ServiceSet::new(config.services.clone())
     } else {
@@ -110,10 +139,16 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
         term::banner(env!("CARGO_PKG_VERSION"), color);
     }
 
-    let logs = match args.log_dir.as_ref() {
+    let logs = match log_dir.as_ref() {
         Some(dir) => Some(CliSink::open_logs(dir)?),
         None => None,
     };
+
+    if !args.json && !args.quiet {
+        if let Some(folder) = run_folder.as_ref() {
+            println!("  run {run}  {}", folder.display());
+        }
+    }
 
     let stats = Arc::new(Stats::new());
     let sink: Arc<dyn EventSink> = Arc::new(CliSink {
@@ -133,6 +168,8 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
         None => None,
     };
 
+    let (yara, sigma) = load_detection(&args)?;
+
     let runtime = Arc::new(Runtime {
         config: Arc::new(config),
         sink,
@@ -141,6 +178,8 @@ pub fn start(args: Args) -> anyhow::Result<ExitCode> {
         dump,
         stats,
         human_output: !args.json && !args.quiet,
+        yara,
+        sigma,
     });
 
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -163,6 +202,130 @@ fn spawn_ticker(runtime: Arc<Runtime>, secs: u64) {
             println!("{}", term::ticker_line(&snapshot));
         }
     });
+}
+
+fn rules_as_scan(args: &Args) -> Option<String> {
+    let value = args.rules.as_ref()?.to_string_lossy().to_string();
+    let low = value.to_ascii_lowercase();
+    if matches!(low.as_str(), "*" | "all" | "sigma" | "yara") {
+        return Some(value);
+    }
+    if low.ends_with(".toml") {
+        return None;
+    }
+    if low.ends_with(".yar")
+        || low.ends_with(".yara")
+        || low.ends_with(".yml")
+        || low.ends_with(".yaml")
+        || args.rules.as_ref().map(|p| p.is_dir()).unwrap_or(false)
+    {
+        return Some(value);
+    }
+    None
+}
+
+fn scan_selector(args: &Args) -> Option<String> {
+    args.scan.clone().or_else(|| rules_as_scan(args))
+}
+
+type Detection = (Option<Arc<canopy_rules::YaraSet>>, Option<Arc<canopy_rules::SigmaSet>>);
+
+fn load_detection(args: &Args) -> anyhow::Result<Detection> {
+    let Some(selector) = scan_selector(args) else {
+        return Ok((None, None));
+    };
+    let dir = &args.rules_dir;
+    let low = selector.to_ascii_lowercase();
+    let mut yara = None;
+    let mut sigma = None;
+    match low.as_str() {
+        "*" | "all" => {
+            yara = Some(load_yara(&dir.join("yara"))?);
+            sigma = Some(load_sigma(&dir.join("sigma"))?);
+        }
+        "yara" => yara = Some(load_yara(&dir.join("yara"))?),
+        "sigma" => sigma = Some(load_sigma(&dir.join("sigma"))?),
+        _ => {
+            let path = Path::new(&selector);
+            if path.is_dir() {
+                yara = Some(load_yara(path)?);
+                sigma = Some(load_sigma(path)?);
+            } else if low.ends_with(".yar") || low.ends_with(".yara") {
+                yara = Some(load_yara(path)?);
+            } else {
+                sigma = Some(load_sigma(path)?);
+            }
+        }
+    }
+    if !args.json {
+        let yc = yara.as_ref().map(|y| y.count()).unwrap_or(0);
+        let sc = sigma.as_ref().map(|s| s.count()).unwrap_or(0);
+        println!("  loaded {yc} yara rules and {sc} sigma rules for scanning");
+    }
+    Ok((yara, sigma))
+}
+
+fn load_yara(path: &Path) -> anyhow::Result<Arc<canopy_rules::YaraSet>> {
+    let (set, _) = canopy_rules::YaraSet::load(path)?;
+    Ok(Arc::new(set))
+}
+
+fn load_sigma(path: &Path) -> anyhow::Result<Arc<canopy_rules::SigmaSet>> {
+    let (set, _) = canopy_rules::SigmaSet::load(path)?;
+    Ok(Arc::new(set))
+}
+
+fn run_detection(
+    runtime: &Runtime,
+    service: &str,
+    peer: Option<SocketAddr>,
+    bytes: Option<&[u8]>,
+    text: Option<&str>,
+) {
+    if let (Some(yara), Some(bytes)) = (runtime.yara.as_ref(), bytes) {
+        if !yara.is_empty() {
+            for hit in yara.scan(bytes) {
+                let mut event =
+                    Event::new(EventKind::Detection, service, format!("yara {}", hit.rule))
+                        .with("engine", "yara")
+                        .with("rule", hit.rule.clone());
+                if !hit.tags.is_empty() {
+                    event = event.with("tags", hit.tags.join(","));
+                }
+                if let Some(peer) = peer {
+                    event = event.peer(peer);
+                }
+                runtime.sink.emit(event);
+            }
+        }
+    }
+    if let Some(sigma) = runtime.sigma.as_ref() {
+        if sigma.is_empty() {
+            return;
+        }
+        let mut haystack = String::new();
+        if let Some(text) = text {
+            haystack.push_str(text);
+            haystack.push(' ');
+        }
+        if let Some(bytes) = bytes {
+            let take = bytes.len().min(8192);
+            haystack.push_str(&String::from_utf8_lossy(&bytes[..take]));
+        }
+        if haystack.trim().is_empty() {
+            return;
+        }
+        for hit in sigma.match_text(&haystack) {
+            let mut event =
+                Event::new(EventKind::Detection, service, format!("sigma {}", hit.title))
+                    .with("engine", "sigma")
+                    .with("rule", hit.title.clone());
+            if let Some(peer) = peer {
+                event = event.peer(peer);
+            }
+            runtime.sink.emit(event);
+        }
+    }
 }
 
 fn preflight_check(args: &Args, services: &ServiceSet) {
@@ -206,9 +369,11 @@ fn build_config(args: &Args) -> anyhow::Result<Config> {
         None => Config::default(),
     };
     if let Some(path) = args.rules.as_ref() {
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        config.rules = parse_rules(&raw)?;
+        if rules_as_scan(args).is_none() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            config.rules = parse_rules(&raw)?;
+        }
     }
     config.mode = match args.mode {
         ModeArg::Isolated => Mode::Isolated,
@@ -324,7 +489,7 @@ fn shutdown(runtime: &Runtime) {
         }
     }
     if runtime.human_output {
-        print!("{}", term::summary_block(&snapshot));
+        print!("{}", term::summary_block(&snapshot, runtime.capture.is_some()));
     }
 }
 
@@ -375,6 +540,7 @@ async fn udp_loop(socket: UdpSocket, service: Service, runtime: Arc<Runtime>) {
                     .with("qtype", qtype_name(qtype))
                     .with("reply", format!("{reply:?}")),
                 );
+                run_detection(&runtime, "dns", Some(peer), None, Some(&host));
                 if let Some(response) = build_response(payload, &reply, 60) {
                     let _ = socket.send_to(&response, peer).await;
                     if let (Some(capture), Some(local)) = (runtime.capture.as_ref(), local) {
@@ -535,6 +701,7 @@ where
                             );
                         }
                     }
+                    run_detection(&runtime, "http", Some(peer), Some(body), None);
                 }
             }
         }
@@ -550,6 +717,13 @@ where
             .with("user_agent", request.user_agent.clone().unwrap_or_default())
             .with("bytes_in", read as u64),
         );
+        let request_text = format!(
+            "{} {} {}",
+            request.path,
+            host,
+            request.user_agent.clone().unwrap_or_default()
+        );
+        run_detection(&runtime, "http", Some(peer), None, Some(&request_text));
 
         let keep_alive = wants_keep_alive(&request);
         let out = render_response(&runtime.config.rules, &request.path, keep_alive);
@@ -808,6 +982,7 @@ where
         if let Some(dump) = runtime.dump.as_ref() {
             let _ = dump.save(service.name(), "raw", &buffer[..read]);
         }
+        run_detection(&runtime, service.name(), Some(peer), Some(&buffer[..read]), None);
         runtime.sink.emit(
             Event::new(
                 EventKind::RawPayload,
@@ -906,6 +1081,7 @@ fn save_upload(runtime: &Runtime, service: &str, kind: &str, data: &[u8], peer: 
             );
         }
     }
+    run_detection(runtime, service, Some(peer), Some(data), None);
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -950,6 +1126,8 @@ mod tests {
             dump: None,
             stats: Arc::new(Stats::new()),
             human_output: false,
+            yara: None,
+            sigma: None,
         })
     }
 
@@ -1011,6 +1189,8 @@ mod tests {
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
             human_output: false,
+            yara: None,
+            sigma: None,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1051,6 +1231,8 @@ mod tests {
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
             human_output: false,
+            yara: None,
+            sigma: None,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1105,6 +1287,8 @@ mod tests {
             dump: Some(dump.clone()),
             stats: Arc::new(Stats::new()),
             human_output: false,
+            yara: None,
+            sigma: None,
         });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();

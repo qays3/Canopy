@@ -258,19 +258,22 @@ pub fn ticker_line(snapshot: &StatsSnapshot) -> String {
     format!("  {}", paint(PURPLE, &body))
 }
 
-pub fn summary_block(snapshot: &StatsSnapshot) -> String {
+pub fn summary_block(snapshot: &StatsSnapshot, capture_on: bool) -> String {
     let mut out = String::new();
     out.push('\n');
     out.push_str(&format!("  {}\n", bold(&paint(LEAF, "canopy session summary"))));
     out.push_str(&format!("  {}\n", dim(&"-".repeat(34))));
-    let rows = [
+    let mut rows = vec![
         ("connections", snapshot.connections.to_string()),
         ("bytes captured", human_bytes(snapshot.bytes_in)),
-        ("pcap packets", snapshot.packets.to_string()),
-        ("loot artifacts", snapshot.artifacts.to_string()),
     ];
+    if capture_on {
+        rows.push(("pcap packets", snapshot.packets.to_string()));
+    }
+    rows.push(("loot artifacts", snapshot.artifacts.to_string()));
     for (label, value) in rows {
-        out.push_str(&format!("  {:<16}{}\n", dim(label), bold(&value)));
+        let cell = format!("{label:<16}");
+        out.push_str(&format!("  {}{}\n", dim(&cell), bold(&value)));
     }
     if !snapshot.events_by_service.is_empty() {
         out.push_str(&format!("  {}\n", dim("by service")));

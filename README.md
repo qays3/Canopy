@@ -194,10 +194,11 @@ canopy <action>
 | `--rules-dir` | | dir | Where synced detection rules live. Default `./rules` |
 | `--sync-rules` | | which | Download rules into the rules dir: `all`, `sigma`, or `yara`, then exit |
 | `--config` | `-c` | path | Full configuration file |
-| `--capture` | | path | Write a PCAPNG capture to this path |
-| `--dump` | | dir | Save what samples upload into this directory |
-| `--summary` | | path | Write a run summary JSON on exit |
-| `--log-dir` | | dir | Write `events.jsonl` and `canopy.log` into this directory |
+| `--capture` | | path | Write the PCAPNG capture to an exact path instead of the per-run folder |
+| `--no-capture` | | | Turn off the automatic per-run capture |
+| `--dump` | | dir | Save uploads under `dir/<run>`, a new folder per run |
+| `--summary` | | path | Write the run summary JSON to an exact path |
+| `--log-dir` | | dir | Write `events.jsonl` and `canopy.log` under `dir/<run>`, a new folder per run |
 | `--hexdump` | | | Print a hexdump of every captured payload |
 | `--stats-interval` | | seconds | Print a live traffic line every N seconds |
 | `--extra-port` | | list | Extra ports for the catch all listener |
@@ -277,7 +278,8 @@ Tags: `up` a listener is bound, `conn` a new connection, `dns` a resolve, `req` 
 - **Hexdump.** `--hexdump` prints an offset, hex and ASCII dump of every captured payload, so an uploaded body is visible inline without opening the loot file.
 - **Live counter.** `--stats-interval <s>` prints a running line every s seconds: `live  conn 2  pkts 0  loot 1  in 276 B  top c2.qayssarayra.com x2`.
 - **Log files.** `--log-dir <dir>` writes `events.jsonl` (one JSON event per line) and `canopy.log` (plain readable lines). Both are written regardless of what the terminal shows.
-- **Summary.** On Ctrl-C a summary block prints, and `--summary <path>` also writes it as JSON:
+- **Per-run folders.** `--dump` and `--log-dir` each create a timestamped subfolder per run, like `loot/20261208-101618`, so runs do not overwrite each other and stay as a history. A `capture.pcapng` and a `summary.json` are written into that folder automatically, so a plain `--dump` run already gives you a capture. Use `--capture <path>` to put the pcap at an exact path instead, or `--no-capture` to turn the automatic one off. Canopy prints the run folder on start.
+- **Summary.** On Ctrl-C a summary block prints, and `--summary <path>` also writes it as JSON. The `pcap packets` line shows only when a capture is active:
 
 ```text
   canopy session summary

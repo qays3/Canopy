@@ -73,10 +73,11 @@ COMMON OPTIONS
     -r, --rules <path>        TOML rule file, or *, sigma, yara to scan with
         --scan <selector>     load detection rules (* sigma yara or a path)
         --rules-dir <dir>     where synced rules live, default ./rules
-        --capture <path>      write a PCAPNG capture
-        --dump <dir>          save what samples upload into this directory
+        --capture <path>      write a PCAPNG capture to an exact path
+        --no-capture          turn off the automatic per-run capture
+        --dump <dir>          save uploads under dir/<run>, one folder per run
         --summary <path>      write a run summary JSON on exit
-        --log-dir <dir>       write events.jsonl and canopy.log into this dir
+        --log-dir <dir>       write logs under dir/<run>, one folder per run
         --hexdump             print a hexdump of every captured payload
         --stats-interval <s>  print a live traffic line every s seconds
         --json                emit events as newline delimited JSON
@@ -288,8 +289,15 @@ With --dump <dir> Canopy saves what a sample uploads:
     catchall  the raw payload on an extra port
 
 Each file is named <service>-<kind>-<seq>-<sha256 prefix>.bin and the full
-SHA-256 is printed in the event for that upload. The directory is created
-if it does not exist. Uploads are capped at 1 MiB each.
+SHA-256 is printed in the event for that upload. Uploads are capped at 1 MiB
+each.
+
+Every run gets its own folder. With --dump <dir> and --log-dir <dir> Canopy
+creates dir/<run> where <run> is a timestamp like 20261208-101618, so runs do
+not overwrite each other and stay as a history. A per-run capture.pcapng and
+summary.json are written into that folder automatically, so a plain run with
+--dump already produces a capture. Pass --capture <path> to put the pcap at an
+exact path instead, or --no-capture to turn the automatic one off.
 "#;
 
 const SUMMARY: &str = r#"

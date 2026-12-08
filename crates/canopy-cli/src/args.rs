@@ -52,6 +52,9 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub capture: Option<PathBuf>,
 
+    #[arg(long)]
+    pub no_capture: bool,
+
     #[arg(long, value_name = "DIR")]
     pub dump: Option<PathBuf>,
 
